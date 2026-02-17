@@ -1,14 +1,14 @@
 # smtp-checkeur
 
-Python CLI tool to verify email addresses by connecting directly to the domain's SMTP server.
+Outil CLI Python pour verifier des adresses email en se connectant directement au serveur SMTP du domaine.
 
-## How it works
+## Fonctionnement
 
-1. Validates the email format
-2. DNS lookup for the domain's MX records
-3. SMTP connection on port 25 → `EHLO` → `MAIL FROM` → `RCPT TO`
-4. Response code 250/251 = valid, 550+ = invalid
-5. Catch-all server detection (accepts any address)
+1. Validation du format de l'adresse
+2. Lookup DNS des enregistrements MX du domaine (avec cache TTL 300s)
+3. Connexion SMTP port 25 → `EHLO` → `STARTTLS` → `MAIL FROM` → `RCPT TO`
+4. Code 250/251 = valide, 450/451 = greylisting (retry automatique apres 35s), 550+ = invalide
+5. Detection catch-all (double probe pour fiabilite)
 
 ## Installation
 
@@ -20,7 +20,7 @@ pip install -r requirements.txt
 
 ## Usage
 
-### Single email
+### Email unique
 
 ```bash
 python3 smtp_checker.py -e "user@example.com"
@@ -29,44 +29,83 @@ python3 smtp_checker.py -e "user@example.com"
 ```
 Email:     user@example.com
 Valid:     oui
+Status:    valid
 Catch-all: non
+MX Host:   mx1.example.com
 ```
 
-### CSV batch processing
+### Email unique — sortie JSON
+
+```bash
+python3 smtp_checker.py -e "user@example.com" --json
+```
+
+```json
+{
+  "email": "user@example.com",
+  "valid": true,
+  "catch_all": false,
+  "status": "valid",
+  "mx_host": "mx1.example.com",
+  "error": null
+}
+```
+
+### Traitement batch CSV
 
 ```bash
 python3 smtp_checker.py -f emails.csv -o results.csv
 ```
 
-The input file must contain an `email` column. The output file will contain:
+Le fichier d'entree doit contenir une colonne `email`. Le CSV de sortie contient :
 
 ```csv
-email,smtp_valid
-user@example.com,oui
-bad@fake.com,non
+email,smtp_valid,status,catch_all,mx_host,error
+user@example.com,oui,valid,non,mx1.example.com,
+bad@fake.com,non,invalid,non,,No MX records
 ```
 
-### Options
+En mode batch, les emails sont groupes par domaine. Chaque domaine est traite dans un thread dedie avec reutilisation de la connexion SMTP, et les domaines sont verifies en parallele.
 
-| Option | Description |
-|--------|-------------|
-| `-e` | Single email to verify |
-| `-f` | Input CSV file |
-| `-o` | Output CSV file (required with `-f`) |
-| `-t` | SMTP timeout in seconds (default: 10) |
-| `-v` | Verbose mode (debug) |
+### Batch avec options avancees
+
+```bash
+python3 smtp_checker.py -f emails.csv -o results.csv --workers 3 --delay 1 --json
+```
+
+## Options
+
+| Option | Type | Defaut | Description |
+|--------|------|--------|-------------|
+| `-e` | str | — | Email unique a verifier |
+| `-f` | str | — | Fichier CSV d'entree |
+| `-o` | str | — | Fichier CSV de sortie (requis avec `-f`) |
+| `-t` | int | `10` | Timeout SMTP en secondes |
+| `-v` | flag | off | Mode verbose (debug) |
+| `--helo` | str | env `SMTP_HELO_HOST` ou `vps-9cc500b0.vps.ovh.net` | Hostname EHLO |
+| `--json` | flag | off | Sortie JSON (mode `-e` : stdout, mode `-f` : fichier `.json`) |
+| `--delay` | float | `2.0` | Delai en secondes entre chaque verification dans un domaine |
+| `--workers` | int | `5` | Nombre de threads paralleles en mode batch |
+| `--no-greylist-retry` | flag | off | Skip le retry greylisting (plus rapide, moins precis) |
+
+## Robustesse
+
+- **Greylisting** : sur un code 4xx au `RCPT TO`, le script attend 35s puis retente (`RSET` → `MAIL FROM` → `RCPT TO`). Desactivable avec `--no-greylist-retry`.
+- **Retry transitoire** : sur deconnexion, timeout ou reset, retry automatique (1 retry, 3s de delai) avant de passer au MX suivant.
+- **Cache DNS MX** : les lookups MX sont caches 300s pour eviter les requetes repetees en batch.
+- **Double probe catch-all** : 2 adresses aleatoires avec des patterns differents doivent etre acceptees pour confirmer un serveur catch-all.
+- **Reutilisation de connexion** : en mode batch, une seule connexion SMTP par domaine avec `RSET` entre chaque email. Reconnexion automatique si la connexion tombe.
 
 ## Limitations
 
-- **Port 25**: Most cloud providers (AWS, GCP, Azure) block outbound port 25. The tool must run on a server that allows outgoing SMTP connections.
-- **Greylisting**: Some servers temporarily reject the first connection attempt (code 450).
-- **Rate limiting**: Bulk verification may trigger server-side rate limits.
-- **False negatives**: Servers like Gmail reject `RCPT TO` from unknown senders, which may return `non` even for valid addresses.
+- **Port 25** : la plupart des providers cloud (AWS, GCP, Azure) bloquent le port 25 sortant. L'outil doit tourner sur un serveur qui autorise les connexions SMTP sortantes.
+- **Rate limiting** : la verification en masse peut declencher des limites cote serveur.
+- **Faux negatifs** : certains serveurs (Gmail) rejettent le `RCPT TO` d'expediteurs inconnus, ce qui peut retourner `non` pour des adresses valides.
 
-## Dependencies
+## Dependances
 
-- [dnspython](https://www.dnspython.org/) — DNS MX queries
-- Python standard library: `smtplib`, `argparse`, `csv`, `socket`
+- [dnspython](https://www.dnspython.org/) — requetes DNS MX
+- Python standard library : `smtplib`, `argparse`, `csv`, `socket`, `time`, `os`, `json`, `collections`, `concurrent.futures`
 
 ## License
 
