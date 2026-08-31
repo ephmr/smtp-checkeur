@@ -1,16 +1,33 @@
 # smtp-checkeur
 
-Python CLI tool to verify email addresses by connecting directly to the domain's SMTP server.
+Ask a domain's mail server whether a mailbox exists, and stop before sending anything.
 
-## How it works
+The conversation goes `EHLO` → `STARTTLS` → `MAIL FROM` → `RCPT TO`, then hangs up. `RCPT TO`
+is where the server says whether it would accept the recipient, so the answer costs one
+round trip and nothing lands in anyone's inbox.
 
-1. Email format validation
-2. DNS lookup for MX records (cached with 300s TTL)
-3. SMTP connection on port 25 → `EHLO` → `STARTTLS` → `MAIL FROM` → `RCPT TO`
-4. Response code 250/251 = valid, 450/451 = greylisting (automatic retry after 35s), 550+ = invalid
-5. Catch-all detection (dual probe for reliability)
+```console
+$ smtp_checker.py -e postmaster@example.org
+address  postmaster@example.org
+status   valid
+mx       mx.example.org
+smtp     250
+```
 
-## Installation
+## Verdicts
+
+| Status | Meaning |
+|---|---|
+| `valid` | The server accepted the recipient, and the domain is not catch-all. |
+| `invalid` | The server refused the recipient, the address is malformed, or the domain takes no mail. |
+| `catch-all` | The server accepts *every* recipient, so accepting this one proves nothing. |
+| `greylisted` | The server deferred us, and was still deferring on retry. No verdict. |
+| `unknown` | The server refused *us* — policy block, blocklist, timeout. Says nothing about the address. |
+
+The last two are not failures to report as `invalid`. A checker that says "invalid" when it
+was actually blocked is worse than one that admits it does not know.
+
+## Install
 
 ```bash
 git clone https://github.com/ephmr/smtp-checkeur.git
@@ -18,94 +35,84 @@ cd smtp-checkeur
 pip install -r requirements.txt
 ```
 
-## Usage
+## Set your identity first
 
-### Single email
-
-```bash
-python3 smtp_checker.py -e "user@example.com"
-```
-
-```
-Email:     user@example.com
-Valid:     oui
-Status:    valid
-Catch-all: non
-MX Host:   mx1.example.com
-```
-
-### Single email — JSON output
+Every probe announces who is calling, and receiving servers check it. A checker that
+introduces itself badly gets deferred or blocklisted, and returns wrong answers while it does.
 
 ```bash
-python3 smtp_checker.py -e "user@example.com" --json
+export SMTP_HELO_HOST="mail.your-domain.example"   # must resolve back to your IP
+export SMTP_MAIL_FROM="postmaster@your-domain.example"
 ```
 
-```json
-{
-  "email": "user@example.com",
-  "valid": true,
-  "catch_all": false,
-  "status": "valid",
-  "mx_host": "mx1.example.com",
-  "error": null
-}
-```
+There is no built-in default hostname. Without the flag or the variable the script uses this
+machine's FQDN, and if it has none it stops rather than announcing a name you do not control.
 
-### CSV batch processing
+## Use
 
 ```bash
-python3 smtp_checker.py -f emails.csv -o results.csv
+./smtp_checker.py -e user@example.com
+./smtp_checker.py -e user@example.com --json
+
+./smtp_checker.py -f contacts.csv -o results.csv
+./smtp_checker.py -f contacts.csv -o results.csv --workers 3 --delay 5
 ```
 
-The input file must contain an `email` column. The output CSV contains:
+The input is a CSV with an `email` column, or a plain file with one address per line.
 
 ```csv
-email,smtp_valid,status,catch_all,mx_host,error
-user@example.com,oui,valid,non,mx1.example.com,
-bad@fake.com,non,invalid,non,,No MX records
+email,status,mx,code,error
+ada@example.com,valid,mx.example.com,250,
+ghost@example.com,invalid,mx.example.com,550,
 ```
 
-In batch mode, emails are grouped by domain. Each domain is processed in a dedicated thread with SMTP connection reuse, and domains are verified in parallel.
+| Option | Default | |
+|---|---|---|
+| `-e, --email` | — | one address |
+| `-f, --file` | — | a CSV column or a plain list |
+| `-o, --output` | — | CSV to write (required with `--file`) |
+| `--json` | off | print JSON; with `--file`, also write `<output>.json` |
+| `--helo` | `$SMTP_HELO_HOST`, else FQDN | name announced in `EHLO` |
+| `--from` | `$SMTP_MAIL_FROM`, else `postmaster@<helo>` | envelope sender |
+| `-t, --timeout` | `10` | seconds |
+| `--delay` | `2` | pause between addresses of one domain |
+| `--workers` | `5` | domains in parallel |
+| `--greylist-delay` | `60` | wait before retrying deferrals |
+| `--no-greylist-retry` | off | report deferrals without retrying |
 
-### Batch with advanced options
+## How it behaves
 
-```bash
-python3 smtp_checker.py -f emails.csv -o results.csv --workers 3 --delay 1 --json
-```
+**One connection per domain, several domains at once.** Addresses on the same domain share a
+connection and are spaced by `--delay`; domains run in parallel. Hammering one server with
+parallel recipients is what makes a checker look like an enumeration attack.
 
-## Options
+**Greylisting is waited out with the connection closed.** A 4xx on `RCPT TO` means "come back
+later". Deferred addresses are collected, the session closed, and they are retried on a fresh
+connection. Sleeping on an open socket — the obvious implementation — fails, because most
+servers drop an idle session well before the retry is due.
 
-| Option | Type | Default | Description |
-|--------|------|---------|-------------|
-| `-e` | str | — | Single email to verify |
-| `-f` | str | — | Input CSV file |
-| `-o` | str | — | Output CSV file (required with `-f`) |
-| `-t` | int | `10` | SMTP timeout in seconds |
-| `-v` | flag | off | Verbose mode (debug) |
-| `--helo` | str | env `SMTP_HELO_HOST` or `vps-9cc500b0.vps.ovh.net` | EHLO hostname |
-| `--json` | flag | off | JSON output (`-e`: stdout, `-f`: `.json` file) |
-| `--delay` | float | `2.0` | Delay in seconds between checks within a domain |
-| `--workers` | int | `5` | Parallel threads in batch mode |
-| `--no-greylist-retry` | flag | off | Skip greylisting retry (faster, less accurate) |
+**Catch-all is probed once per domain, with two random addresses.** Both must be accepted; one
+can be accepted by an alias rule without the domain being catch-all.
 
-## Reliability
+**MX answers are cached**, negative ones too, so a list full of one dead domain does not
+re-query DNS for every row. Null MX records are honoured.
 
-- **Greylisting**: on a 4xx response to `RCPT TO`, the script waits 35s then retries (`RSET` → `MAIL FROM` → `RCPT TO`). Can be disabled with `--no-greylist-retry`.
-- **Transient retry**: on disconnect, timeout or connection reset, automatic retry (1 retry, 3s delay) before moving to the next MX.
-- **DNS MX cache**: MX lookups are cached for 300s to avoid repeated queries in batch mode.
-- **Dual catch-all probe**: 2 random addresses with different patterns must both be accepted to confirm a catch-all server.
-- **Connection reuse**: in batch mode, a single SMTP connection per domain with `RSET` between each email. Automatic reconnection if the connection drops.
+## Limits
 
-## Limitations
+- **Outbound port 25 is blocked by AWS, GCP, Azure and most consumer ISPs.** This has to run
+  somewhere that allows it, or everything comes back `unknown`.
+- **Large providers do not answer truthfully.** Gmail and Outlook accept every `RCPT TO` from
+  an unknown sender, or refuse the probe. Expect `catch-all` or `unknown` there.
+- **`valid` is a snapshot** — the server would have accepted the recipient at that moment, not
+  that a human reads the mailbox.
+- **Verification is visible.** Connections are logged at the receiving end, and the source IP
+  builds a reputation.
 
-- **Port 25**: most cloud providers (AWS, GCP, Azure) block outbound port 25. The tool must run on a server that allows outgoing SMTP connections.
-- **Rate limiting**: bulk verification may trigger server-side rate limits.
-- **False negatives**: some servers (Gmail) reject `RCPT TO` from unknown senders, which may return invalid for addresses that actually exist.
+## Intended use
 
-## Dependencies
-
-- [dnspython](https://www.dnspython.org/) — DNS MX queries
-- Python standard library: `smtplib`, `argparse`, `csv`, `socket`, `time`, `os`, `json`, `collections`, `concurrent.futures`
+Cleaning a list you already own: bounce reduction on your own mailing list, addresses collected
+through your own forms, a domain you administer. Not for harvesting addresses on a domain you
+have no relationship with.
 
 ## License
 

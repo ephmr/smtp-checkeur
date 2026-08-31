@@ -1,4 +1,7 @@
 __pycache__/
 *.pyc
-*.csv
+.venv/
 .env
+# results contain the addresses that were checked
+*.csv
+*.json
